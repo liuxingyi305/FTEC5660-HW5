@@ -217,14 +217,3 @@ This illustrates the importance of distinguishing decimal ratios, percentages, a
 
 Together, these cases show that reliable financial analysis requires not only correct calculations, but also robust structured output and consistent interpretation of units.
 
-## 6. Human-AI Collaboration Reflection
-
-The development process combined automated instruction generation with human evaluation.
-
-The AI models helped identify recurring error patterns and propose supplementary instructions. However, human judgment remained necessary to assess whether a proposed rule was sufficiently general, whether it conflicted with existing financial calculation principles, and whether its acceptance criterion was appropriate.
-
-The Check set provided an independent validation mechanism during optimization, while the Test set was reserved for final evaluation. Reviewing the remaining incorrect answers also helped identify weaknesses that were not apparent from the overall accuracy score.
-
-An important lesson is that a higher score does not automatically mean that an instruction set is universally correct. Learned conventions may reflect the preferences of a particular research desk, and overly broad rules may introduce errors in other contexts.
-
-Overall, this project demonstrates a practical approach to self-improving LLM systems: use AI to propose improvements, use independent data to validate them, and retain human oversight to assess reliability and generalizability.
