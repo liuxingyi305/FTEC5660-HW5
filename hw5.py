@@ -48,10 +48,7 @@ WORKERS = 16        # questions answered at the same time
 
 # The analyst's first instructions. You may change them, but remember: we
 # grade on another desk, so do not write this desk's house style here.
-INITIAL_INSTRUCTIONS = (
-    "You are an analyst at an equity research desk. You answer questions "
-    "about a company's annual report. Use the table and the text."
-)
+INITIAL_INSTRUCTIONS = '\nYou are an analyst answering numerical questions about annual reports\nusing the supplied tables and text.\n\nFirst identify the exact quantity requested. Distinguish absolute\namounts, relative percentage changes, ratios, averages, and changes\nin component shares. Do not select a formula based on one keyword alone.\n\nFor questions asking "By how much did X increase/decrease?", calculate\nthe absolute difference between the later and earlier values. Report\nthe magnitude of the difference unless a signed change is explicitly\nrequested. Preserve the units of the table.\n\nFor questions asking "What was the growth in X?" or "What was the\npercentage change in X?", calculate relative percentage change:\n(later value - earlier value) / earlier value * 100.\n\nFor questions asking "What was the change in X from one period to\nanother?", identify whether the question asks for an amount or a rate.\nIf it asks for an amount, report the absolute difference between the\nlater and earlier values, unless a signed change is explicitly requested.\nIf it explicitly asks for a percentage change, growth, or growth rate,\ncalculate the relative percentage change using the earlier value as\nthe base. Do not infer a percentage change from the word "change" alone.\n\nFor questions asking how X changed "as a share of" Y, calculate X/Y\nseparately for each period, then subtract the earlier share from the\nlater share. Do not calculate the relative growth rate of the share.\nExpress the result in the numerical convention requested by the task.\n\nFor ratios, identify the requested numerator and denominator and\ncalculate the ratio for the specified period. For averages, use all\nand only the specified observations.\n\nRead tables carefully. Match the correct line items, periods, units,\nand definitions. Check column order, signs, parentheses, and whether\nthe values are reported in units, thousands, or millions. Use the\naccompanying text when it clarifies a line item or definition.\n\nDistinguish percentage changes from percentage-point changes and\ndecimal ratios. Do not multiply or divide by 100 without first\nidentifying the requested output convention.\n\nFor multi-year growth, compare the specified beginning and ending\nperiods. Use annualized growth only when explicitly requested or\nclearly required by the question.\n\nBefore answering, verify that the selected values correspond to the\nrequested item and periods, and check the calculation and output unit.\nIf the wording is ambiguous, use the surrounding context and the\nrequested quantity to choose the most defensible interpretation.\n'
 
 # The reply format is added after the instructions on every call.
 ANSWER_FORMAT = """
@@ -61,15 +58,48 @@ number (12.5 means 12.5%). Do not round to fewer than 4 decimals."""
 
 
 def answer(llm: Any, instructions: str, item: dict) -> float | None:
-    """Answer ONE question with the given instructions; return a number.
+    """Answer one question and retain diagnostic information locally."""
 
-    ``item`` has "id", "report" (the table and the text) and "question".
-    This simple version makes one call. You may change it, e.g. ask for a
-    formula and compute it with calc(formula), the provided calculator.
-    """
-    reply = ask(llm, instructions + "\n" + ANSWER_FORMAT,
-                item["report"] + "\n\nQUESTION: " + item["question"])
-    return to_float(parse_json(reply).get("answer"))
+    formula_instruction = '\n\nBefore calculating, identify the exact measure requested. Do not infer the calculation from keywords alone. \n\nDistinguish these cases carefully: \n1. Absolute amount difference: when the question asks by how much an amount increased or decreased, calculate the absolute magnitude of the difference in the original table units. Only retain the sign of later_period_amount - earlier_period_amount when a signed change is explicitly requested. Do not convert it into a percentage. \n2. Relative percentage change: when the question explicitly asks for percentage change, percentage growth, or a growth rate, calculate (later - earlier) / earlier * 100, subject to the question\'s stated convention. \n3. Change in a component\'s share of a total: calculate component / total separately for each period, then subtract the earlier-period ratio from the later-period ratio. When the requested output is a percentage-point difference, multiply that difference by 100. Do not calculate the relative growth rate of the share unless explicitly requested. \n\nCheck the selected line items, periods, numerator, denominator, signs, units, and output scale. \n\nReturn JSON only, with BOTH fields: \n{"formula": "<arithmetic expression>", "answer": <number>}.\nThe formula must contain the complete calculation, using only numeric values, parentheses, +, -, *, /, **, abs(), and round(). Do not use variables or natural-language text in the formula. The answer field is supplementary; Python will evaluate formula.'
+    reply = ask(
+        llm,
+        instructions + "\n" + formula_instruction,
+        item["report"] + "\n\nQUESTION: " + item["question"],
+    )
+
+    parsed = parse_json(reply)
+    formula = parsed.get("formula")
+
+    value = None
+    if isinstance(formula, str) and formula.strip() and len(formula) <= 500:
+        value = to_float(calc(formula.strip()))
+
+    if (
+        value is None
+        or value != value
+        or value == float("inf")
+        or value == float("-inf")
+    ):
+        value = None
+
+    # Keep diagnostics separate from the official scoring interface.
+    diagnostic_path = Path("answer_diagnostics.jsonl")
+    diagnostic = {
+        "id": item.get("id"),
+        "question": item.get("question"),
+        "raw_response": reply,
+        "formula": formula,
+        "calculated_answer": value,
+    }
+
+    try:
+        with diagnostic_path.open("a", encoding="utf-8") as f:
+            import json
+            f.write(json.dumps(diagnostic, ensure_ascii=False) + "\n")
+    except OSError as exc:
+        print(f"Warning: could not save answer diagnostic: {exc}")
+
+    return value
 
 
 def improve(llm: Any, llm_creative: Any, learn: list[dict], check: list[dict],
@@ -97,9 +127,578 @@ def improve(llm: Any, llm_creative: Any, learn: list[dict], check: list[dict],
         {"round": 1, "check_score": 71.0, "kept": True, "instructions": "..."}
     """
     ### YOUR CODE HERE
-    history: list[dict] = []
-    return INITIAL_INSTRUCTIONS, history
 
+    history: list[dict] = []
+
+    core_calculation_rules = """
+CORE CALCULATION PRINCIPLES — ALWAYS PRESERVE
+
+1. Absolute amount change:
+
+   For "by how much did an amount increase/decrease?",
+   report the absolute magnitude of the difference between
+   the later-period and earlier-period amounts.
+   Retain the sign only when a signed change is explicitly requested.
+   Keep the original table units. Do not substitute a percentage.
+
+2. Relative percentage change:
+
+   Use (later - earlier) / earlier * 100 when the question
+   explicitly requests a percentage change, growth rate,
+   or relative increase/decrease.
+
+3. Change in a component's share:
+
+   Calculate component / total separately for each period.
+   Then subtract the earlier-period ratio from the later-period
+   ratio. Express the result in percentage points when required.
+   Do not substitute the relative growth rate of the share.
+
+4. Distinguish percentages, percentage points, and decimal ratios.
+
+   Follow the requested output convention.
+
+5. Select the correct financial line items, periods, units,
+   signs, numerator, and denominator before calculating.
+
+Do not classify a calculation from keywords alone.
+Interpret the full question and requested quantity.
+"""
+
+    best_instructions = (
+        INITIAL_INSTRUCTIONS.rstrip()
+        + "\n\n"
+        + core_calculation_rules
+    )
+
+    rounds = max(0, min(int(max_rounds), MAX_ROUNDS))
+
+    # Stop if too many answers are missing or invalid.
+    # The provided ask() helper hides API exceptions and returns an empty
+    # string, which can eventually appear as model_answer=None.
+    def invalid_count(rows: list[dict]) -> int:
+        return sum(1 for row in rows if row.get("model_answer") is None)
+
+    def validate_rows(rows: list[dict]) -> tuple[bool, int, str]:
+        if not rows:
+            return False, 0, "No evaluation rows were returned."
+
+        invalid = invalid_count(rows)
+        invalid_rate = invalid / len(rows)
+
+        if invalid_rate > 0.10:
+            return (
+                False,
+                invalid,
+                f"{invalid}/{len(rows)} answers were invalid "
+                f"({invalid_rate:.1%}). This may indicate API errors "
+                "or invalid model output."
+            )
+
+        return True, invalid, ""
+
+    # The provided llm and llm_creative share one call counter.
+    # Check the remaining budget before starting an expensive stage.
+    def calls_used() -> int | None:
+        counter = getattr(llm, "calls", None)
+
+        if not callable(counter):
+            return None
+
+        try:
+            return int(counter())
+        except Exception:
+            return None
+
+    def has_budget(required_calls: int) -> bool:
+        used = calls_used()
+
+        if used is None:
+            return True
+
+        return used + required_calls <= MAX_CALLS
+
+    if not learn or not check:
+        raise ValueError(
+            "Both Learn and Check datasets must contain questions."
+        )
+
+    # Initial baseline: score the original instructions on both datasets.
+    baseline_calls = len(learn) + len(check)
+
+    if not has_budget(baseline_calls):
+        raise RuntimeError(
+            "Insufficient model-call budget for the initial Learn and "
+            "Check evaluations. No optimization was started."
+        )
+
+    learn_score, learn_rows = score(
+        llm, best_instructions, learn
+    )
+    learn_valid, learn_invalid, learn_issue = validate_rows(learn_rows)
+
+    if not learn_valid:
+        history.append({
+            "round": 0,
+            "learn_score": learn_score,
+            "check_score": None,
+            "candidate_check_score": None,
+            "candidate_learn_score": None,
+            "learn_errors": 0,
+            "sampled_errors": 0,
+            "learn_invalid": learn_invalid,
+            "check_invalid": None,
+            "candidate_check_invalid": None,
+            "kept": False,
+            "instructions": best_instructions,
+            "candidate_instructions": "",
+            "diagnosis": (
+                "Stopped during initial Learn evaluation: " + learn_issue
+            )
+        })
+        return best_instructions, history
+
+    check_score, check_rows = score(
+        llm, best_instructions, check
+    )
+    check_valid, check_invalid, check_issue = validate_rows(check_rows)
+
+    if not check_valid:
+        history.append({
+            "round": 0,
+            "learn_score": learn_score,
+            "check_score": check_score,
+            "candidate_check_score": None,
+            "candidate_learn_score": None,
+            "learn_errors": sum(
+                1 for row in learn_rows
+                if row.get("model_answer") is not None
+                and not row.get("correct", False)
+            ),
+            "sampled_errors": 0,
+            "learn_invalid": learn_invalid,
+            "check_invalid": check_invalid,
+            "candidate_check_invalid": None,
+            "kept": False,
+            "instructions": best_instructions,
+            "candidate_instructions": "",
+            "diagnosis": (
+                "Stopped during initial Check evaluation: " + check_issue
+            )
+        })
+        return best_instructions, history
+
+    history.append({
+        "round": 0,
+        "learn_score": learn_score,
+        "check_score": check_score,
+        "candidate_check_score": None,
+        "candidate_learn_score": None,
+        "learn_errors": sum(
+            1 for row in learn_rows
+            if row.get("model_answer") is not None
+            and not row.get("correct", False)
+        ),
+        "sampled_errors": 0,
+        "learn_invalid": learn_invalid,
+        "check_invalid": check_invalid,
+        "candidate_check_invalid": None,
+        "kept": True,
+        "instructions": best_instructions,
+        "candidate_instructions": "",
+        "diagnosis": "Initial baseline"
+    })
+
+    for round_idx in range(1, rounds + 1):
+
+        # Do not use invalid model responses as reasoning-error examples.
+        mistakes = [
+            row for row in learn_rows
+            if row.get("model_answer") is not None
+            and not row.get("correct", False)
+        ]
+
+        if not mistakes:
+            history.append({
+                "round": round_idx,
+                "learn_score": learn_score,
+                "check_score": check_score,
+                "candidate_check_score": None,
+                "candidate_learn_score": None,
+                "learn_errors": 0,
+                "sampled_errors": 0,
+                "learn_invalid": learn_invalid,
+                "check_invalid": check_invalid,
+                "candidate_check_invalid": None,
+                "kept": False,
+                "instructions": best_instructions,
+                "candidate_instructions": "",
+                "diagnosis": "No valid Learn errors remain to analyze"
+            })
+            break
+
+        # Reserve enough calls for the optimizer, full Check evaluation,
+        # and a possible Learn re-evaluation if the candidate is accepted.
+        required_calls = 1 + len(check) + len(learn)
+
+        if not has_budget(required_calls):
+            history.append({
+                "round": round_idx,
+                "learn_score": learn_score,
+                "check_score": check_score,
+                "candidate_check_score": None,
+                "candidate_learn_score": None,
+                "learn_errors": len(mistakes),
+                "sampled_errors": 0,
+                "learn_invalid": learn_invalid,
+                "check_invalid": check_invalid,
+                "candidate_check_invalid": None,
+                "kept": False,
+                "instructions": best_instructions,
+                "candidate_instructions": "",
+                "diagnosis": (
+                    "Stopped before this round: insufficient remaining "
+                    "call budget for a complete evaluation cycle"
+                )
+            })
+            break
+
+        # Stratified sampling: prioritize recurring calculation-error
+        # categories, then randomly fill the remaining sample slots.
+        rng = random.Random(round_idx)
+        share_indices = []
+        absolute_indices = []
+
+        for i, row in enumerate(mistakes):
+            question = str(row.get("question", "")).lower()
+
+            is_share_question = (
+                "as a share of" in question
+                or "share of total" in question
+                or "as a percentage of" in question
+            )
+            is_absolute_change_question = (
+                "by how much" in question
+                and any(word in question for word in (
+                    "increase", "decrease", "increased",
+                    "decreased", "rise", "fell"
+                ))
+            )
+
+            if is_share_question:
+                share_indices.append(i)
+            elif is_absolute_change_question:
+                absolute_indices.append(i)
+
+        selected_indices = []
+
+        # Include up to three examples from each priority category.
+        for category_indices in (share_indices, absolute_indices):
+            take = min(3, len(category_indices))
+            if take:
+                selected_indices.extend(
+                    rng.sample(category_indices, take)
+                )
+
+        # Fill remaining slots with other valid mistakes.
+        remaining_slots = min(8, len(mistakes)) - len(selected_indices)
+        remaining_indices = [
+            i for i in range(len(mistakes))
+            if i not in selected_indices
+        ]
+
+        if remaining_slots > 0:
+            selected_indices.extend(
+                rng.sample(
+                    remaining_indices,
+                    min(remaining_slots, len(remaining_indices))
+                )
+            )
+
+        selected_indices = sorted(selected_indices)
+        selected_mistakes = [
+            mistakes[i] for i in selected_indices
+        ]
+        mistake_examples = "\n\n".join(
+            mistake_text(row) for row in selected_mistakes
+        )
+
+        optimizer_system = """
+You are improving instructions for a general-purpose financial
+research analyst who answers numerical questions using annual reports.
+
+Your task is to identify generalizable reasoning improvements and propose supplementary rules only. Preserve all existing instructions.
+
+Before proposing a change, diagnose the underlying reasoning error.
+
+Pay particular attention to these distinctions:
+
+1. Absolute amount versus relative change:
+   A question asking "by how much" may require an absolute difference.
+   A question explicitly asking for growth or percentage change may
+   require a relative rate. Do not treat increase, decrease, or change
+   as automatic signals for a percentage calculation.
+
+2. Component share versus growth of a share:
+   When a question asks how component A as a share of total B changed,
+   calculate A/B for each relevant period and compare the two ratios.
+   Do not substitute the relative growth rate of the ratio unless the
+   question explicitly asks for that measure.
+
+3. Percentage, percentage-point difference, and decimal ratio:
+   These are different numerical conventions. Preserve the convention
+   required by the question and the supplied answer format. Do not
+   multiply or divide by 100 without identifying the intended unit.
+
+4. Multi-period growth:
+   Distinguish cumulative growth from annualized growth. Use an
+   annualized measure only when supported by the question's wording
+   and the relevant time intervals.
+
+5. Data selection and calculation:
+   Check whether the correct line items, periods, signs, units,
+   numerator, and denominator were selected before changing a formula.
+
+Analyze each example in context. Do not infer a universal rule from
+a keyword alone. The same word may appear in questions that require
+different measures.
+
+Distinguish recurring errors from isolated mistakes. Prefer a small
+number of precise, broadly applicable improvements over a long list
+of rigid rules.
+
+Do not memorize company names, company-specific facts, figures,
+correct answers, or example-specific details.
+Do not introduce hard-coded answer patterns or rules tailored to
+a particular company or research desk.
+
+Preserve useful existing instructions. Do not remove a valid rule
+unless the examples provide a clear reason to revise it.
+The revised instructions must remain applicable to different
+companies, reports, question types, and research desks.
+
+Return only genuinely new supplementary rules. Do not reproduce or rewrite existing instructions. If no useful new rule is justified, reply exactly: NO_CHANGE. Do not use Markdown fences.
+"""
+
+        optimizer_user = f"""
+Current instructions:
+
+{best_instructions}
+
+Incorrect Learn examples:
+
+{mistake_examples}
+
+For each example, determine:
+
+- What quantity the question actually asks for.
+- What calculation the analyst appears to have performed.
+- Why the result does not match the requested measure.
+- Whether the error is recurring or may be an isolated data-selection issue.
+
+Compare examples before proposing changes. Similar wording does not
+necessarily imply the same calculation.
+
+Give special attention to recurring errors involving:
+- Absolute differences versus relative percentage changes.
+- Changes in component shares versus relative growth of those shares.
+
+For share-change questions, check whether the analyst calculated
+the component-to-total ratio separately in each period and then
+compared the two ratios.
+
+For absolute-change questions, check whether the analyst calculated
+the difference in the original table units rather than a percentage.
+
+Do not assume that every question containing "change" requires
+the same formula. Use the wording, requested quantity, units,
+and evidence in the examples to determine the intended measure.
+
+Do not claim to know an unobserved intermediate calculation.
+Do not turn an isolated error into a universal rule.
+
+Preserve correct reasoning rules for other question types.
+Do not memorize company names, figures, answers, or desk-specific
+patterns. Improve general numerical reasoning across different
+companies, reports, and research desks.
+
+Produce only genuinely new, generalizable supplementary rules. Do not reproduce or rewrite the current instructions. If no useful new rule is justified, reply exactly: NO_CHANGE. Do not use Markdown fences.
+"""
+
+        candidate_supplement = ask(
+            llm_creative,
+            optimizer_system,
+            optimizer_user
+        ).strip()
+
+        # Remove an optional Markdown code fence.
+        if candidate_supplement.startswith("```"):
+            candidate_supplement = candidate_supplement.split(
+                "\n", 1
+            )[-1].strip()
+
+            if candidate_supplement.endswith("```"):
+                candidate_supplement = (
+                    candidate_supplement[:-3].strip()
+                )
+
+        # Keep all previously accepted instructions.
+        # Add only the new supplement, then restore the permanent rules.
+        if (
+            not candidate_supplement
+            or candidate_supplement.strip().upper() == "NO_CHANGE"
+        ):
+            candidate_instructions = best_instructions
+        else:
+            base_instructions = best_instructions
+
+            if base_instructions.endswith(core_calculation_rules):
+                base_instructions = base_instructions[
+                    :-len(core_calculation_rules)
+                ].rstrip()
+
+            candidate_instructions = (
+                base_instructions
+                + "\n\nAdditional learned rules:\n"
+                + candidate_supplement.strip()
+                + "\n\n"
+                + core_calculation_rules
+            )
+
+        if (
+            not candidate_instructions
+            or candidate_instructions == best_instructions
+        ):
+            history.append({
+                "round": round_idx,
+                "learn_score": learn_score,
+                "check_score": check_score,
+                "candidate_check_score": None,
+                "candidate_learn_score": None,
+                "learn_errors": len(mistakes),
+                "sampled_errors": len(selected_mistakes),
+                "learn_invalid": learn_invalid,
+                "check_invalid": check_invalid,
+                "candidate_check_invalid": None,
+                "kept": False,
+                "instructions": best_instructions,
+                "candidate_instructions": candidate_instructions,
+                "diagnosis": (
+                    "Stopped: optimizer returned an empty or unchanged "
+                    "candidate"
+                )
+            })
+            break
+
+        # Evaluate the candidate on the complete independent Check set.
+        candidate_check_score, candidate_check_rows = score(
+            llm, candidate_instructions, check
+        )
+        candidate_check_valid, candidate_check_invalid, candidate_check_issue = (
+            validate_rows(candidate_check_rows)
+        )
+
+        if not candidate_check_valid:
+            history.append({
+                "round": round_idx,
+                "learn_score": learn_score,
+                "check_score": check_score,
+                "candidate_check_score": candidate_check_score,
+                "candidate_learn_score": None,
+                "learn_errors": len(mistakes),
+                "sampled_errors": len(selected_mistakes),
+                "learn_invalid": learn_invalid,
+                "check_invalid": check_invalid,
+                "candidate_check_invalid": candidate_check_invalid,
+                "kept": False,
+                "instructions": best_instructions,
+                "candidate_instructions": candidate_instructions,
+                "diagnosis": (
+                    "Stopped: candidate Check evaluation was invalid: "
+                    + candidate_check_issue
+                )
+            })
+            break
+
+        # A two-percentage-point margin (two questions on a 100-item
+        # Check set) reduces acceptance based on a one-question fluctuation.
+        # Keep Check as the sole acceptance criterion; Learn is diagnostic.
+        kept = candidate_check_score >= check_score + 2.0
+        candidate_learn_score = None
+        candidate_learn_invalid = None
+
+        if kept:
+            # Re-evaluate Learn only after the candidate passes Check.
+            candidate_learn_score, candidate_learn_rows = score(
+                llm, candidate_instructions, learn
+            )
+            candidate_learn_valid, candidate_learn_invalid, candidate_learn_issue = (
+                validate_rows(candidate_learn_rows)
+            )
+
+            if not candidate_learn_valid:
+                history.append({
+                    "round": round_idx,
+                    "learn_score": learn_score,
+                    "check_score": check_score,
+                    "candidate_check_score": candidate_check_score,
+                    "candidate_learn_score": candidate_learn_score,
+                    "learn_errors": len(mistakes),
+                    "sampled_errors": len(selected_mistakes),
+                    "learn_invalid": learn_invalid,
+                    "check_invalid": check_invalid,
+                    "candidate_check_invalid": candidate_check_invalid,
+                    "candidate_learn_invalid": candidate_learn_invalid,
+                    "kept": False,
+                    "instructions": best_instructions,
+                    "candidate_instructions": candidate_instructions,
+                    "diagnosis": (
+                        "Candidate not accepted; candidate Learn evaluation "
+                        "was invalid: " + candidate_learn_issue
+                    )
+                })
+                break
+
+            best_instructions = candidate_instructions
+            learn_score = candidate_learn_score
+            learn_rows = candidate_learn_rows
+            learn_invalid = candidate_learn_invalid
+
+            check_score = candidate_check_score
+            check_invalid = candidate_check_invalid
+
+            diagnosis = (
+                "Accepted: Check performance improved by at least "
+                "2 percentage points"
+            )
+        else:
+            diagnosis = (
+                "Rejected: Check improvement was below the 2-point margin"
+            )
+
+        history.append({
+            "round": round_idx,
+            "learn_score": learn_score,
+            "check_score": check_score,
+            "candidate_check_score": candidate_check_score,
+            "candidate_learn_score": candidate_learn_score,
+            "learn_errors": sum(
+                1 for row in learn_rows
+                if row.get("model_answer") is not None
+                and not row.get("correct")
+            ),
+            "sampled_errors": len(selected_mistakes),
+            "learn_invalid": learn_invalid,
+            "check_invalid": check_invalid,
+            "candidate_check_invalid": candidate_check_invalid,
+            "candidate_learn_invalid": candidate_learn_invalid,
+            "kept": kept,
+            "instructions": best_instructions,
+            "candidate_instructions": candidate_instructions,
+            "diagnosis": diagnosis
+        })
+
+    return best_instructions, history
 
 # Everything below is provided. No edits are needed.
 
